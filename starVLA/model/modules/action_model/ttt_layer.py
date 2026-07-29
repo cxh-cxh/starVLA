@@ -16,9 +16,12 @@
 #
 # where f is a two-layer MLP with GeLU (RoboTTT Appendix A.1), η = base_lr (0.1) ·
 # softplus(θ_lr) is a *learned* inner learning rate, and the fast-weight init W0 is
-# meta-learned through the outer task loss. A learned gate g (init ≈ 0.001) scales the
-# TTT contribution before the residual add (RoboTTT Eq. 3), preserving pretrained
-# capabilities at the start of training.
+# meta-learned through the outer task loss. The residual is combined as
+# O = tanh(α) ⊙ O_TTT + O_attn (RoboTTT Eq. 3), where α ∈ ℝ^d is a per-dimension,
+# tanh-bounded gate (init ≈ 0.001). The tanh bound keeps the TTT contribution
+# coefficient in [-1, 1] so the residual stream cannot be amplified without limit,
+# preserving pretrained capabilities at the start of training and preventing the
+# outer optimizer from driving the gate into fp32 overflow (NaN) over a long run.
 #
 # For tractability over long contexts, we use the standard **mini-batch / chunked** TTT:
 # the sequence is split into chunks of length L; within a chunk, the inner gradient is
@@ -44,7 +47,7 @@ class TTTLayer(nn.Module):
     """Multi-head TTT-MLP layer (RoboTTT / Sun et al.).
 
     Input  ``x``: ``[B, T, C]`` (B = batch, T = sequence / time length, C = channels).
-    Output ``y``: ``[B, T, C]`` with ``y = x + gate · out_proj(TTT_out)``.
+    Output ``y``: ``[B, T, C]`` with ``y = x + tanh(α) · out_proj(TTT_out)`` (Eq. 3).
     Returns ``(y, new_state)`` where ``new_state`` is the carried fast-weight state
     ``(W1, W2)`` for streaming / TBPTT across calls.
     """
@@ -82,9 +85,14 @@ class TTTLayer(nn.Module):
         # Learned inner learning rate: η = base_lr · softplus(θ_lr).
         self.theta_lr = nn.Parameter(torch.zeros(num_heads))  # softplus(0) ≈ 0.693 → small η
 
-        # Output projection + residual gate (Eq. 3).
+        # Output projection + residual gate (Eq. 3): O = tanh(α) ⊙ O_TTT + O_attn.
+        # α ∈ ℝ^d is a per-dimension, tanh-bounded gate (init 0.001). The tanh bound is
+        # load-bearing for stability: it keeps the TTT contribution coefficient in [-1, 1]
+        # so the residual stream cannot be amplified without limit as α is meta-learned,
+        # which would otherwise overflow (fp32 inf -> NaN) after the outer optimizer drifts
+        # α across a long run (compounded x num DiT blocks). Faithful to RoboTTT Eq. 3.
         self.out_proj = nn.Linear(dim, dim, bias=False)
-        self.gate = nn.Parameter(torch.tensor(float(gate_init)))
+        self.gate = nn.Parameter(torch.full((dim,), float(gate_init)))
 
         # RoPE across the time dimension (RoboTTT Appendix A.1: "We use RoPE").
         self.rope_theta = rope_theta
@@ -173,7 +181,7 @@ class TTTLayer(nn.Module):
             out = self._fast(W1, W2, Q)  # [B, H, T, d]
             out = out.reshape(B, T, C)
             out = self.out_proj(out)
-            y = x + self.gate * out
+            y = x + torch.tanh(self.gate) * out
             return y, (W1, W2)
 
         # Inner gradient step needs a graph. During a training forward the outer graph is
@@ -228,5 +236,5 @@ class TTTLayer(nn.Module):
         out = torch.cat(outs, dim=2)  # [B, H, T, d]
         out = out.reshape(B, T, C)
         out = self.out_proj(out)
-        y = x + self.gate * out
+        y = x + torch.tanh(self.gate) * out
         return y, (W1, W2)
