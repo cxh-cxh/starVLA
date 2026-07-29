@@ -34,7 +34,7 @@ framework:
     # Must match the data chunk length produced by AlohaDataConfig.action_indices
     # (= list(range(8)) in data_config.py). The framework slices each per-timestep
     # action chunk to [-action_horizon:]; a mismatch silently truncates / errors.
-    action_horizon: 8
+    action_horizon: 16
 
     # === N1.7 flow-matching head — sized to match nvidia/GR00T-N1.7-3B so the
     # converted warm-start checkpoint (see trainer.pretrained_checkpoint below)
@@ -117,7 +117,7 @@ trainer:
   # base) and the VLM stay at their init. Leave reload_modules EMPTY so the loader
   # takes the full-load path (a non-empty reload_modules='action_model' would use
   # strict=True and crash on the missing TTT/register keys).
-  pretrained_checkpoint: ./playground/Pretrained_models/GR00T-N1.7-3B-starvla.pt
+  pretrained_checkpoint: /inspire/qb-ilm/project/robot-reasoning/public/model/nvidia/GR00T-N1.7-3B-starvla.pt
   reload_modules: ''                # '' (falsy) -> full load (strict=False)
   is_resume: false                  # warm-start, not resume an interrupted run
 

@@ -5,6 +5,7 @@
 
 set -e
 source .venv/bin/activate
+wandb offline
 # ========== Required parameter ==========
 config_yaml=./examples/realRobots/aloha/train_files/aloha.yaml  # Training config file (required)
 
@@ -23,7 +24,7 @@ run_id=aloha_robottt
 per_device_batch_size=1
 
 # NCCL / communication settings (mirrors run_libero_train.sh)
-export NCCL_SOCKET_IFNAME=bond0
+export NCCL_SOCKET_IFNAME=eth0
 export NCCL_IB_HCA=mlx5_2,mlx5_3
 export NCCL_BLOCKING_WAIT=1
 export NCCL_ASYNC_ERROR_HANDLING=1

@@ -378,4 +378,20 @@ DATASET_NAMED_MIXTURES = {
         ("task350", 1.0, "aloha"),
         # (dataset_folder_name, sampling_weight, robot_type_config)
     ],
+
+    "rmbench": [
+        ("battery_try", 1.0, "robotwin"),
+        ("blocks_ranking_try", 1.0, "robotwin"),
+        ("cover_blocks", 1.0, "robotwin"),
+        ("observe_and_pickup", 1.0, "robotwin"),
+        ("put_back_block", 1.0, "robotwin"),
+        ("swap_T", 1.0, "robotwin"),
+        ("place_block_mat", 1.0, "robotwin"),
+        ("rearrange_blocks", 1.0, "robotwin"),
+        ("swap_blocks", 1.0, "robotwin"),
+        ("classify_blocks", 1.0, "robotwin"),
+        ("press_button", 1.0, "robotwin"),
+        ("storage_blocks", 1.0, "robotwin"),
+        # (dataset_folder_name, sampling_weight, robot_type_config)
+    ],        
 }
