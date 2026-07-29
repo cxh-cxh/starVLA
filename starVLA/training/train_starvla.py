@@ -417,6 +417,36 @@ class VLATrainer(TrainerUtils):
                 action_loss = output_dict["action_loss"]
                 total_loss = action_loss
 
+            # ── Non-finite loss guard ──────────────────────────────────────
+            # A single transient inf/nan in the forward (a bad sample, a
+            # numerical spike, bf16 overflow in the backbone, …) would otherwise
+            # poison the optimizer state and parameters: backward(nan) -> nan
+            # grads (clip_grad_norm_ does NOT sanitize nan) -> optimizer.step()
+            # writes nan into the Adam moments + params, and every subsequent
+            # step is then nan forever. Skip the step instead — zero grads, do
+            # not step the optimizer / scheduler, log the event (incl. whether
+            # params are already non-finite, to tell cause from symptom) — so
+            # the model stays at its last good state and training continues.
+            if not torch.isfinite(total_loss).item():
+                loss_val = float(total_loss.detach().item())
+                # Scan params: are they already non-finite (symptom) or clean
+                # (=> the inf came from this batch's forward, the real cause)?
+                bad_params = []
+                for n, p in self.model.named_parameters():
+                    if not torch.isfinite(p).all():
+                        bad_params.append(n)
+                        if len(bad_params) >= 5:
+                            break
+                self.optimizer.zero_grad()
+                if self.accelerator.is_main_process:
+                    logger.warning(
+                        f"[nan-guard] step={self.completed_steps} non-finite action_loss={loss_val}; "
+                        f"skipping optimizer/scheduler step. "
+                        f"non-finite params={len(bad_params)}"
+                        f"{' (' + ', '.join(bad_params) + ')' if bad_params else ''}."
+                    )
+                return {"action_dit_loss": float("nan")}
+
             self.accelerator.backward(total_loss)
 
             if self.config.trainer.gradient_clipping is not None:
