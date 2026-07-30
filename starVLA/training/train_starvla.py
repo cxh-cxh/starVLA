@@ -13,6 +13,7 @@ Conventions:
 # Standard Library
 import argparse
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -449,8 +450,39 @@ class VLATrainer(TrainerUtils):
 
             self.accelerator.backward(total_loss)
 
+            # ── Non-finite gradient guard ─────────────────────────────────
+            # The loss guard above only catches a non-finite FORWARD. The actual
+            # poisoning happens here: a finite loss can still yield non-finite
+            # gradients (a backward through a degenerate op — sqrt(0)/log(0)/an
+            # attention softmax edge — or a bf16 grad overflow in DeepSpeed's
+            # all-reduce). clip_grad_norm_ sanitizes *inf* (the 0-scale branch)
+            # but NOT *nan*: the clip coefficient is max_norm/(norm+1e-6), and
+            # for norm=nan that is nan, so grads stay nan. optimizer.step() then
+            # writes nan into the Adam moments + params, and every step after is
+            # nan forever — even though the loss guard skips those. So check the
+            # post-clip grad norm and skip the step (zero grads, no step) on any
+            # non-finite norm. This is what prevents the "all losses nan
+            # afterwards" bricking.
             if self.config.trainer.gradient_clipping is not None:
-                self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.trainer.gradient_clipping)
+                grad_norm_t = self.accelerator.clip_grad_norm_(
+                    self.model.parameters(), self.config.trainer.gradient_clipping
+                )
+                grad_norm = float(grad_norm_t.detach().item())
+            else:
+                grad_norm = float(
+                    torch.linalg.vector_norm(
+                        torch.cat([p.grad.detach().flatten() for p in self.model.parameters() if p.grad is not None])
+                    ).item()
+                )
+            if not math.isfinite(grad_norm):
+                self.optimizer.zero_grad()
+                if self.accelerator.is_main_process:
+                    logger.warning(
+                        f"[nan-guard] step={self.completed_steps} non-finite grad_norm={grad_norm} "
+                        f"(loss was finite={float(total_loss.detach().item()):.4f}); "
+                        f"skipping optimizer/scheduler step to avoid poisoning params/optimizer state."
+                    )
+                return {"action_dit_loss": action_loss.item()}
 
             self.optimizer.step()
             # Only step the LR scheduler when gradients are actually synced
