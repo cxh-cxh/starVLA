@@ -420,6 +420,42 @@ class VLATrainer(TrainerUtils):
             dist.all_reduce(flag, op=dist.ReduceOp.MIN)
         return flag.item() == 0.0
 
+    def _sanitize_nonfinite_state(self, action_loss: torch.Tensor) -> None:
+        """Zero out non-finite params + their optimizer state in place (RoboTTT recovery).
+
+        If the Adam m/v was poisoned by a non-finite grad that slipped through
+        (e.g. before grad-sanitization was active, or via a None ``p.grad`` under
+        ZeRO-2), finite grads now still produce nan updates. Sanitize the params
+        and (best-effort) the optimizer state so training recovers instead of
+        staying nan forever. Sanitizing a param to 0 is a perturbation, but the
+        affected params (timestep_encoder / register_tokens) re-learn — far better
+        than a permanently bricked run.
+        """
+        bad = [(n, p) for n, p in self.model.named_parameters() if not torch.isfinite(p.data).all()]
+        if not bad:
+            return
+        for _, p in bad:
+            p.data.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+        try:
+            state = self.optimizer.state
+            for _, p in bad:
+                if p in state:
+                    for v in state[p].values():
+                        if torch.is_tensor(v):
+                            v.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+        except Exception:
+            # Under DeepSpeed ZeRO-1/2 the optimizer state is partitioned and may
+            # not be reachable via .state; the param sanitize above still breaks
+            # the immediate nan, and grad-sanitization on subsequent steps keeps
+            # new updates clean.
+            pass
+        if self.accelerator.is_main_process:
+            logger.warning(
+                f"[nan-guard] step={self.completed_steps} sanitized {len(bad)} non-finite "
+                f"params+optimizer-state (loss={float(action_loss.detach().item())}); "
+                f"names: {[n for n, _ in bad][:5]}"
+            )
+
     def _train_step(self, batch_vla, batch_vlm=None):
         """Execute single training step.
 
@@ -459,33 +495,33 @@ class VLATrainer(TrainerUtils):
             self.accelerator.backward(total_loss)
 
             if is_robottt:
-                # ── Non-finite GRADIENT guard (distributed, RoboTTT only) ────
-                # A finite loss can still yield non-finite grads (backward through
-                # sqrt(0)/log(0)/a softmax edge, or a bf16 grad overflow in DeepSpeed's
-                # all-reduce). accelerator.clip_grad_norm_ returns None under DeepSpeed
-                # (it clips internally) so the norm cannot be read from it; scan the
-                # grads directly and all-reduce the finiteness flag. If any rank is
-                # non-finite, ALL skip optimizer.step() (zero grads) so the Adam state +
-                # params stay clean — this is what prevents "all losses nan afterwards".
-                local_grad_bad = False
+                # ── Sanitize non-finite grads (RoboTTT only, PREVENTION) ──────
+                # Under DeepSpeed ZeRO-2, accelerator.clip_grad_norm_ returns None
+                # (DeepSpeed clips+steps internally) and grads are partitioned, so a
+                # detect-and-skip scan of p.grad is unreliable AND cannot recover a
+                # poisoned Adam m/v state once a non-finite grad slips through
+                # (finite grads then keep producing nan updates -> "all losses nan
+                # afterwards"). Prevent it at the source instead: zero out non-finite
+                # grad entries in-place BEFORE DeepSpeed's clip+step. Clean grads ->
+                # clean Adam m/v -> clean params, so a single transient inf/nan can no
+                # longer brick the run. Each rank sanitizes its own grad partition;
+                # no collective needed (the step proceeds normally with clean grads).
                 for p in self.model.parameters():
                     if p.grad is not None and not torch.isfinite(p.grad).all():
-                        local_grad_bad = True
-                        break
-                if self._any_rank_nonfinite(local_grad_bad):
-                    self.optimizer.zero_grad()
-                    if self.accelerator.is_main_process:
-                        logger.warning(
-                            f"[nan-guard] step={self.completed_steps} non-finite grads "
-                            f"(loss was finite={float(total_loss.detach().item()):.4f}); "
-                            f"skipping optimizer/scheduler step to avoid poisoning params/optimizer state."
-                        )
-                    return {"action_dit_loss": action_loss.item()}
+                        p.grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
 
             if self.config.trainer.gradient_clipping is not None:
                 self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.trainer.gradient_clipping)
 
             self.optimizer.step()
+
+            if is_robottt:
+                # ── Recover already-poisoned state (RoboTTT only) ───────────
+                # If the Adam m/v was poisoned before the sanitize above was active
+                # (or via a None p.grad under ZeRO-2), finite grads now still yield
+                # nan updates. Sanitize params + optimizer state in place so training
+                # can recover instead of staying nan forever.
+                self._sanitize_nonfinite_state(action_loss)
             # Only step the LR scheduler when gradients are actually synced
             # (i.e., not mid-accumulation). Without this guard the scheduler
             # runs gradient_accumulation_steps times faster than intended,
