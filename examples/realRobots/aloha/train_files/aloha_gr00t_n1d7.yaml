@@ -1,0 +1,123 @@
+# ===== Run Configuration =====
+# Plain GR00T N1.7 (NO TTT layers) for the ALOHA bimanual setup (14-DoF, 3 cameras).
+# Uses the registered `Gr00tN1d7` framework (starVLA/model/framework/VLM4A/Gr00tN1d7.py)
+# — AlternateVLDiT action head, no TTT, no register tokens. Warm-starts PERFECTLY from
+# the converted NVIDIA .pt (0 unexpected / 0 missing with vl_self_attention.positional_embeddings=null).
+# This is the stable choice vs RoboTTT (which had 257 random TTT/register params -> NaN source).
+run_id: aloha_gr00t_n1d7
+run_root_dir: results/Checkpoints
+seed: 42
+version_id: "0.21"
+trackers: [jsonl, wandb]
+wandb_entity: your_wandb_entity
+wandb_project: my_robot_project
+is_debug: false
+
+# ===== Model Framework Configuration =====
+framework:
+  name: Gr00tN1d7                    # TTT-free N1.7 (AlternateVLDiT head)
+  qwenvl:
+    # N1.7's backbone = Cosmos-Reason2-2B (hidden 2048). Gated HF model — request access
+    # at https://huggingface.co/nvidia/Cosmos-Reason2-2B then:
+    #   huggingface-cli download nvidia/Cosmos-Reason2-2B \
+    #     --local-dir playground/Pretrained_models/nvidia/Cosmos-Reason2-2B
+    # Required for the DiT attn1.to_k/to_v ([., 2048]) to load from the warm-start .pt.
+    base_vlm: ./playground/Pretrained_models/nvidia/Cosmos-Reason2-2B
+    attn_implementation: flash_attention_2
+
+  action_model:
+    # === Real-robot dimensions (ALOHA bimanual: 7 joints × 2 arms). ===
+    action_dim: 14
+    state_dim: 14
+    # Must equal AlohaDataConfig.action_indices length (= range(16) in data_config.py).
+    action_horizon: 16
+
+    # === N1.7 flow-matching head — sized to match nvidia/GR00T-N1.7-3B so the
+    # converted warm-start .pt loads with 0 unexpected / 0 missing. ===
+    backbone_embedding_dim: 2048    # = Cosmos-Reason2-2B hidden (DiT attn1.to_k/to_v input dim)
+    use_alternate_vl_dit: true      # AlternateVLDiT (image/text alternating cross-attention)
+    attend_text_every_n_blocks: 2
+    use_vlln: true
+    vl_self_attention_cfg:          # N1.7 has 4 vl-self-attn layers
+      num_attention_heads: 32
+      attention_head_dim: 64
+      num_layers: 4
+      dropout: 0.2
+      final_dropout: true
+      positional_embeddings: null   # null -> matches NVIDIA (no pos_embed) -> 0-missing warm-start
+    state_dropout_prob: 0.2         # N1.7 base uses 0.2
+    num_inference_timesteps: 4
+    repeated_diffusion_steps: 1
+    diffusion_model_cfg:
+      positional_embeddings: null
+      num_layers: 32               # N1.7-3B has 32 DiT blocks (must match for full transfer)
+      num_attention_heads: 32
+      attention_head_dim: 48       # inner_dim = 32*48 = 1536
+      norm_type: ada_norm
+      dropout: 0.2
+      final_dropout: true
+      output_dim: 1024
+      interleave_self_attention: true
+      cross_attention_dim: 2048    # = backbone_embedding_dim (framework overwrites from VLM)
+    # NO num_registers / tbptt_segment_length / ttt_cfg — those are RoboTTT-only.
+
+# ===== Dataset Configuration =====
+datasets:
+  # Plain N1.7 trains on per-step samples (B = per_device_batch_size), NOT trajectories.
+  # train_starvla.py is the VLA-SFT recipe; vlm_data is only for the cotrain recipe (leave commented).
+  vla_data:
+    dataset_py: lerobot_datasets
+    data_root_dir: data             # must contain the task350 folder
+    data_mix: task350               # -> "aloha" robot type (AlohaDataConfig in data_config.py)
+    action_type: abs_qpos          # ALOHA: absolute joint-position targets
+    sequential_step_sampling: false
+    per_device_batch_size: 16       # normal batched training (no trajectory/B=1 constraint)
+    load_all_data_for_training: true
+    image_size: [224, 224]
+    default_image_resolution: [3, 224, 224]
+    video_backend: torchvision_av
+
+# ===== Trainer Configuration =====
+trainer:
+  max_train_steps: 100000
+  num_warmup_steps: 5000
+  save_interval: 5000
+  eval_interval: 100
+
+  # === Warm-start from NVIDIA GR00T N1.7 (0 unexpected / 0 missing) ===
+  # Convert once (from repo root):
+  #   STARVLA_REPO=$(pwd) python examples/realRobots/aloha/train_files/gr00t_n1d7_to_starvla.py \
+  #     --nvidia /path/GR00T-N1.7-3B \
+  #     --output playground/Pretrained_models/GR00T-N1.7-3B-starvla.pt
+  # Full load (strict=False) with reload_modules '' -> all 537 N1.7 tensors load cleanly.
+  pretrained_checkpoint: ./playground/Pretrained_models/GR00T-N1.7-3B-starvla.pt
+  reload_modules: ''                # '' (falsy) -> full load (strict=False)
+  is_resume: false
+
+  learning_rate:
+    base: 2.5e-05
+    qwen_vl_interface: 1.0e-05      # VLM backbone LR
+    action_model: 1.0e-04          # N1.7 head LR
+
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 1.0e-06
+
+  freeze_modules: 'qwen_vl_interface'   # freeze the VLM, train the head
+
+  loss_scale:
+    vla: 1.0
+    vlm: 0.1
+
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 4    # effective batch = 16 * 4 * world_size
+  gradient_checkpointing: true
+  logging_frequency: 10
+
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-08
