@@ -13,7 +13,6 @@ Conventions:
 # Standard Library
 import argparse
 import json
-import math
 import os
 import time
 from pathlib import Path
@@ -408,8 +407,28 @@ class VLATrainer(TrainerUtils):
             logger.info(f"  Gradient accumulation steps = {self.accelerator.gradient_accumulation_steps}")
             logger.info(f"  Total batch size = {self.total_batch_size}")
 
+    def _any_rank_nonfinite(self, local_nonfinite: bool) -> bool:
+        """Return True if ANY rank reports a non-finite value.
+
+        With data-parallel DeepSpeed each rank sees a different batch, so a
+        non-finite loss/grad may appear on only some ranks. All ranks must skip
+        the collective ``backward()``/``optimizer.step()`` together or the run
+        desyncs/hangs. MIN-reduce of a {0,1} flag = 0 iff any rank is 0.
+        """
+        flag = torch.tensor(0.0 if local_nonfinite else 1.0, device=self.accelerator.device)
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        return flag.item() == 0.0
+
     def _train_step(self, batch_vla, batch_vlm=None):
-        """Execute single training step."""
+        """Execute single training step.
+
+        For RoboTTT only: a non-finite loss/gradient guard prevents a single
+        transient inf/nan from poisoning the optimizer state + params (which
+        would otherwise make every subsequent step nan). All other frameworks
+        use the original unguarded path.
+        """
+        is_robottt = str(getattr(getattr(self.config, "framework", None), "name", "")).lower() == "robottt"
         with self.accelerator.accumulate(self.model):
             self.optimizer.zero_grad()
 
@@ -418,71 +437,53 @@ class VLATrainer(TrainerUtils):
                 action_loss = output_dict["action_loss"]
                 total_loss = action_loss
 
-            # ── Non-finite loss guard ──────────────────────────────────────
-            # A single transient inf/nan in the forward (a bad sample, a
-            # numerical spike, bf16 overflow in the backbone, …) would otherwise
-            # poison the optimizer state and parameters: backward(nan) -> nan
-            # grads (clip_grad_norm_ does NOT sanitize nan) -> optimizer.step()
-            # writes nan into the Adam moments + params, and every subsequent
-            # step is then nan forever. Skip the step instead — zero grads, do
-            # not step the optimizer / scheduler, log the event (incl. whether
-            # params are already non-finite, to tell cause from symptom) — so
-            # the model stays at its last good state and training continues.
-            if not torch.isfinite(total_loss).item():
-                loss_val = float(total_loss.detach().item())
-                # Scan params: are they already non-finite (symptom) or clean
-                # (=> the inf came from this batch's forward, the real cause)?
-                bad_params = []
-                for n, p in self.model.named_parameters():
-                    if not torch.isfinite(p).all():
-                        bad_params.append(n)
-                        if len(bad_params) >= 5:
-                            break
-                self.optimizer.zero_grad()
-                if self.accelerator.is_main_process:
-                    logger.warning(
-                        f"[nan-guard] step={self.completed_steps} non-finite action_loss={loss_val}; "
-                        f"skipping optimizer/scheduler step. "
-                        f"non-finite params={len(bad_params)}"
-                        f"{' (' + ', '.join(bad_params) + ')' if bad_params else ''}."
-                    )
-                return {"action_dit_loss": float("nan")}
+            if is_robottt:
+                # ── Non-finite LOSS guard (distributed, RoboTTT only) ─────────
+                # A non-finite forward (bad sample / bf16 backbone overflow / spike)
+                # would poison params via backward(nan) -> nan grads -> optimizer.step.
+                # All ranks must skip together or the collective backward()/step() hangs.
+                # (clip_grad_norm_ sanitizes inf but NOT nan, so catch before backward.)
+                local_loss_bad = not torch.isfinite(total_loss).item()
+                if self._any_rank_nonfinite(local_loss_bad):
+                    self.optimizer.zero_grad()
+                    if self.accelerator.is_main_process:
+                        bad_params = [n for n, p in self.model.named_parameters() if not torch.isfinite(p).all()][:5]
+                        logger.warning(
+                            f"[nan-guard] step={self.completed_steps} non-finite action_loss="
+                            f"{float(total_loss.detach().item())}; skipping step. "
+                            f"non-finite params={len(bad_params)}"
+                            f"{' (' + ', '.join(bad_params) + ')' if bad_params else ''}."
+                        )
+                    return {"action_dit_loss": float("nan")}
 
             self.accelerator.backward(total_loss)
 
-            # ── Non-finite gradient guard ─────────────────────────────────
-            # The loss guard above only catches a non-finite FORWARD. The actual
-            # poisoning happens here: a finite loss can still yield non-finite
-            # gradients (a backward through a degenerate op — sqrt(0)/log(0)/an
-            # attention softmax edge — or a bf16 grad overflow in DeepSpeed's
-            # all-reduce). clip_grad_norm_ sanitizes *inf* (the 0-scale branch)
-            # but NOT *nan*: the clip coefficient is max_norm/(norm+1e-6), and
-            # for norm=nan that is nan, so grads stay nan. optimizer.step() then
-            # writes nan into the Adam moments + params, and every step after is
-            # nan forever — even though the loss guard skips those. So check the
-            # post-clip grad norm and skip the step (zero grads, no step) on any
-            # non-finite norm. This is what prevents the "all losses nan
-            # afterwards" bricking.
+            if is_robottt:
+                # ── Non-finite GRADIENT guard (distributed, RoboTTT only) ────
+                # A finite loss can still yield non-finite grads (backward through
+                # sqrt(0)/log(0)/a softmax edge, or a bf16 grad overflow in DeepSpeed's
+                # all-reduce). accelerator.clip_grad_norm_ returns None under DeepSpeed
+                # (it clips internally) so the norm cannot be read from it; scan the
+                # grads directly and all-reduce the finiteness flag. If any rank is
+                # non-finite, ALL skip optimizer.step() (zero grads) so the Adam state +
+                # params stay clean — this is what prevents "all losses nan afterwards".
+                local_grad_bad = False
+                for p in self.model.parameters():
+                    if p.grad is not None and not torch.isfinite(p.grad).all():
+                        local_grad_bad = True
+                        break
+                if self._any_rank_nonfinite(local_grad_bad):
+                    self.optimizer.zero_grad()
+                    if self.accelerator.is_main_process:
+                        logger.warning(
+                            f"[nan-guard] step={self.completed_steps} non-finite grads "
+                            f"(loss was finite={float(total_loss.detach().item()):.4f}); "
+                            f"skipping optimizer/scheduler step to avoid poisoning params/optimizer state."
+                        )
+                    return {"action_dit_loss": action_loss.item()}
+
             if self.config.trainer.gradient_clipping is not None:
-                grad_norm_t = self.accelerator.clip_grad_norm_(
-                    self.model.parameters(), self.config.trainer.gradient_clipping
-                )
-                grad_norm = float(grad_norm_t.detach().item())
-            else:
-                grad_norm = float(
-                    torch.linalg.vector_norm(
-                        torch.cat([p.grad.detach().flatten() for p in self.model.parameters() if p.grad is not None])
-                    ).item()
-                )
-            if not math.isfinite(grad_norm):
-                self.optimizer.zero_grad()
-                if self.accelerator.is_main_process:
-                    logger.warning(
-                        f"[nan-guard] step={self.completed_steps} non-finite grad_norm={grad_norm} "
-                        f"(loss was finite={float(total_loss.detach().item()):.4f}); "
-                        f"skipping optimizer/scheduler step to avoid poisoning params/optimizer state."
-                    )
-                return {"action_dit_loss": action_loss.item()}
+                self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.trainer.gradient_clipping)
 
             self.optimizer.step()
             # Only step the LR scheduler when gradients are actually synced
