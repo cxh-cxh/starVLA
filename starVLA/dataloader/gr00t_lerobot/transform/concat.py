@@ -33,10 +33,12 @@ class ConcatTransform(InvertibleModalityTransform):
         default_factory=list, description="Not used in this transform, kept for compatibility."
     )
 
-    video_concat_order: list[str] = Field(
-        ...,
+    video_concat_order: Optional[list[str]] = Field(
+        default=None,
         description="Concatenation order for each video modality. "
-        "Format: ['video.ego_view_pad_res224_freq20', ...]",
+        "Format: ['video.ego_view_pad_res224_freq20', ...]. "
+        "When None, video concatenation is skipped (used by the latent-world path, "
+        "which selects a sparse subset of views and concatenates them elsewhere).",
     )
 
     state_concat_order: Optional[list[str]] = Field(
@@ -88,11 +90,10 @@ class ConcatTransform(InvertibleModalityTransform):
                 grouped_keys[modality] = []
             grouped_keys[modality].append(key)
 
-        if "video" in grouped_keys:
+        if "video" in grouped_keys and self.video_concat_order is not None:
             # Check if keys in video_concat_order, state_concat_order, action_concat_order are
             # ineed contained in the data. If not, then the keys are misspecified
             video_keys = grouped_keys["video"]
-            assert self.video_concat_order is not None, f"{self.video_concat_order=}, {video_keys=}"
             assert all(
                 item in video_keys for item in self.video_concat_order
             ), f"keys in video_concat_order are misspecified, \n{video_keys=}, \n{self.video_concat_order=}"

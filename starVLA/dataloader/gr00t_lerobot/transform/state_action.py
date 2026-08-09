@@ -294,6 +294,14 @@ class StateActionTransform(InvertibleModalityTransform):
     target_rotations: dict[str, str] = Field(
         default_factory=dict, description="The target representations for each state key."
     )
+    invert_normalized_keys: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Keys whose normalized semantics should be flipped after normalization. "
+            "`binary` keys use `1 - x`; `min_max` keys use `-x`. "
+            "Intended for aligning gripper semantics across datasets."
+        ),
+    )
     normalization_statistics: dict[str, dict] = Field(
         default_factory=dict, description="The statistics for each state key."
     )
@@ -331,7 +339,7 @@ class StateActionTransform(InvertibleModalityTransform):
 
     def model_dump(self, *args, **kwargs):
         if kwargs.get("mode", "python") == "json":
-            include = {"apply_to", "normalization_modes", "target_rotations"}
+            include = {"apply_to", "normalization_modes", "target_rotations", "invert_normalized_keys"}
         else:
             include = kwargs.pop("include", None)
 
@@ -385,6 +393,20 @@ class StateActionTransform(InvertibleModalityTransform):
                     ], f"Binary normalization should only have 0 or 1, but got {normalization_statistics[0]}"
                 else:
                     raise ValueError(f"Invalid normalization mode: {normalization_mode}")
+        for key in self.invert_normalized_keys:
+            if key not in self.apply_to:
+                raise ValueError(
+                    f"invert_normalized_keys contains '{key}', but it is not present in apply_to"
+                )
+            if key not in self.normalization_modes:
+                raise ValueError(
+                    f"invert_normalized_keys contains '{key}', but it has no normalization mode"
+                )
+            if self.normalization_modes[key] not in {"binary", "min_max"}:
+                raise ValueError(
+                    f"invert_normalized_keys only supports binary/min_max-normalized keys, got "
+                    f"{key}={self.normalization_modes[key]}"
+                )
         return self
 
     def set_metadata(self, dataset_metadata: DatasetMetadata):
@@ -475,6 +497,14 @@ class StateActionTransform(InvertibleModalityTransform):
                 binary_threshold=self.binary_threshold,
             )
 
+    @staticmethod
+    def _invert_normalized_value(x: torch.Tensor, mode: str) -> torch.Tensor:
+        if mode == "binary":
+            return torch.ones_like(x) - x
+        if mode == "min_max":
+            return -x
+        raise ValueError(f"Unsupported inversion mode for normalized values: {mode}")
+
     def apply(self, data: dict[str, Any]) -> dict[str, Any]:
         for key in self.apply_to:
             if key not in data:
@@ -497,6 +527,9 @@ class StateActionTransform(InvertibleModalityTransform):
             # Normalize the state
             if key in self._normalizers:
                 state = self._normalizers[key].forward(state)
+            # Flip the normalized semantics if requested (e.g. gripper openness across datasets)
+            if key in self.invert_normalized_keys and key in self._normalizers:
+                state = self._invert_normalized_value(state, self.normalization_modes[key])
             data[key] = state
         return data
 
@@ -511,6 +544,9 @@ class StateActionTransform(InvertibleModalityTransform):
             # Unnormalize the state
             if key in self._normalizers:
                 state = self._normalizers[key].inverse(state)
+            # Un-flip the normalized semantics (inverse of the normalization-time flip)
+            if key in self.invert_normalized_keys and key in self._normalizers:
+                state = self._invert_normalized_value(state, self.normalization_modes[key])
             # Change the state back to its original representation
             if key in self._rotation_transformers:
                 state = self._rotation_transformers[key].inverse(state)

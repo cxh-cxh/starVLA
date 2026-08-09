@@ -37,5 +37,7 @@ from .video import (
     VideoResize,
     VideoToNumpy,
     VideoToTensor,
+    VideoToTensorUint8,
+    VideoToUint8Tensor,
     VideoTransform,
 )

@@ -133,6 +133,58 @@ def print_freeze_status(self):
     print("=========================\n")
 
 
+def sync_module_training_mode(module, mode: bool, parent_mode: bool | None = None):
+    """
+    Recursively synchronize module train/eval mode with parameter freezing.
+
+    In training mode:
+    - subtrees with trainable parameters stay in `train`
+    - subtrees with parameters but no trainable parameters switch to `eval`
+    - parameter-free helper modules inherit the nearest parent mode
+    """
+    flag_cache = {}
+
+    def _collect_flags_cached(cur_module):
+        direct_params = tuple(cur_module.parameters(recurse=False))
+        has_any_params = bool(direct_params)
+        has_trainable_params = any(param.requires_grad for param in direct_params)
+        for child in cur_module.children():
+            child_any, child_trainable = _collect_flags_cached(child)
+            has_any_params = has_any_params or child_any
+            has_trainable_params = has_trainable_params or child_trainable
+        flag_cache[cur_module] = (has_any_params, has_trainable_params)
+        return has_any_params, has_trainable_params
+
+    def _apply_modes(cur_module, requested_mode: bool, inherited_mode: bool | None):
+        if not requested_mode:
+            current_mode = False
+        else:
+            subtree_has_any_params, subtree_has_trainable = flag_cache[cur_module]
+            if subtree_has_trainable:
+                current_mode = True
+            elif subtree_has_any_params:
+                current_mode = False
+            else:
+                current_mode = True if inherited_mode is None else bool(inherited_mode)
+
+        cur_module.train(current_mode)
+        for child in cur_module.children():
+            _apply_modes(child, requested_mode=requested_mode, inherited_mode=current_mode)
+
+    _collect_flags_cached(module)
+    _apply_modes(module, requested_mode=mode, inherited_mode=parent_mode)
+    return module
+
+
+def sync_managed_modules_training_mode(*modules, mode: bool):
+    """Apply `sync_module_training_mode` to each non-null managed module."""
+    for module in modules:
+        if module is None:
+            continue
+        sync_module_training_mode(module, mode=mode, parent_mode=mode)
+    return modules
+
+
 class Registry:
     def __init__(self, name: str):
         self.name = name

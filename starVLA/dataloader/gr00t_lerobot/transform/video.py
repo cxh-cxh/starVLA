@@ -168,19 +168,59 @@ class VideoTransform(ModalityTransform):
                 f"Input data does not match the expected format for {self.__class__.__name__}: {e}"
             ) from e
 
-        # Concatenate views
+        # Concatenate views while preserving each view's own temporal length.
+        # Different views may have different frame counts (e.g. the lawam runtime
+        # consumes the wrist stream as a single static frame while the primary
+        # view carries the full `num_frames` chunk), so we track per-view lengths
+        # and split them back out after the transform instead of assuming a
+        # uniform `(v, t)` layout.
         views = [data[key] for key in self.apply_to]
-        num_views = len(views)
         is_batched = views[0].ndim == 5
-        bs = views[0].shape[0] if is_batched else 1
-        if isinstance(views[0], torch.Tensor):
-            views = torch.cat(views, 0)
-        elif isinstance(views[0], np.ndarray):
-            views = np.concatenate(views, 0)
+        bs = int(views[0].shape[0]) if is_batched else 1
+        view_lengths: list[int] = []
+        flat_views: list[torch.Tensor | np.ndarray] = []
+
+        first_view = views[0]
+        if isinstance(first_view, torch.Tensor):
+            for idx, view in enumerate(views):
+                if not isinstance(view, torch.Tensor):
+                    raise ValueError(f"Mixed view types are not supported, got {type(view)} at index {idx}.")
+                if is_batched:
+                    if view.ndim != 5:
+                        raise ValueError(f"Expected batched video tensor with 5 dims, got {tuple(view.shape)}.")
+                    if int(view.shape[0]) != bs:
+                        raise ValueError(
+                            f"All batched views must share the same batch size, got {int(view.shape[0])} and {bs}."
+                        )
+                    view_lengths.append(int(view.shape[1]))
+                    flat_views.append(rearrange(view, "b t c h w -> (b t) c h w"))
+                else:
+                    if view.ndim != 4:
+                        raise ValueError(f"Expected video tensor with 4 dims, got {tuple(view.shape)}.")
+                    view_lengths.append(int(view.shape[0]))
+                    flat_views.append(view)
+            views = torch.cat(flat_views, dim=0)
+        elif isinstance(first_view, np.ndarray):
+            for idx, view in enumerate(views):
+                if not isinstance(view, np.ndarray):
+                    raise ValueError(f"Mixed view types are not supported, got {type(view)} at index {idx}.")
+                if is_batched:
+                    if view.ndim != 5:
+                        raise ValueError(f"Expected batched video array with 5 dims, got {view.shape}.")
+                    if int(view.shape[0]) != bs:
+                        raise ValueError(
+                            f"All batched views must share the same batch size, got {int(view.shape[0])} and {bs}."
+                        )
+                    view_lengths.append(int(view.shape[1]))
+                    flat_views.append(rearrange(view, "b t c h w -> (b t) c h w"))
+                else:
+                    if view.ndim != 4:
+                        raise ValueError(f"Expected video array with 4 dims, got {view.shape}.")
+                    view_lengths.append(int(view.shape[0]))
+                    flat_views.append(view)
+            views = np.concatenate(flat_views, axis=0)
         else:
-            raise ValueError(f"Unsupported view type: {type(views[0])}")
-        if is_batched:
-            views = rearrange(views, "(v b) t c h w -> (v b t) c h w", v=num_views, b=bs)
+            raise ValueError(f"Unsupported view type: {type(first_view)}")
         # Apply the transform
         if self.backend == "torchvision":
             views = transform(views)
@@ -208,13 +248,17 @@ class VideoTransform(ModalityTransform):
 
         else:
             raise ValueError(f"Backend {self.backend} not supported")
-        # Split views
-        if is_batched:
-            views = rearrange(views, "(v b t) c h w -> v b t c h w", v=num_views, b=bs)
-        else:
-            views = rearrange(views, "(v t) c h w -> v t c h w", v=num_views)
-        for key, view in zip(self.apply_to, views):
-            data[key] = view
+
+        # Split views according to each view's original temporal length.
+        start = 0
+        for key, view_len in zip(self.apply_to, view_lengths):
+            chunk_len = int(view_len * bs) if is_batched else int(view_len)
+            end = start + chunk_len
+            chunk = views[start:end]
+            if is_batched:
+                chunk = rearrange(chunk, "(b t) c h w -> b t c h w", b=bs, t=view_len)
+            data[key] = chunk
+            start = end
         return data
 
     @classmethod
@@ -301,6 +345,40 @@ class VideoCrop(VideoTransform):
             assert (
                 height == self.height and width == self.width
             ), f"Video {key} has invalid shape {height, width}, expected {self.height, self.width}"
+
+
+class VideoOffsetCrop(VideoTransform):
+    top: int = Field(..., description="Top offset of the crop.")
+    left: int = Field(..., description="Left offset of the crop.")
+    height: int = Field(..., description="Crop height.")
+    width: int = Field(..., description="Crop width.")
+
+    def get_transform(self, mode: Literal["train", "eval"] = "train") -> Callable:
+        del mode
+        if self.backend != "torchvision":
+            raise ValueError(f"Backend {self.backend} not supported")
+        top = int(self.top)
+        left = int(self.left)
+        height = int(self.height)
+        width = int(self.width)
+        return lambda frames: frames[..., top : top + height, left : left + width]
+
+    def check_input(self, data: dict[str, Any]):
+        super().check_input(data)
+        for key in self.apply_to:
+            if self.backend != "torchvision":
+                raise ValueError(f"Backend {self.backend} not supported")
+            height, width = data[key].shape[-2:]
+            assert self.top >= 0 and self.left >= 0, (
+                f"VideoOffsetCrop expects non-negative offsets, got top={self.top}, left={self.left}"
+            )
+            assert self.height > 0 and self.width > 0, (
+                f"VideoOffsetCrop expects positive crop size, got height={self.height}, width={self.width}"
+            )
+            assert self.top + self.height <= height and self.left + self.width <= width, (
+                f"Crop window {(self.top, self.left, self.height, self.width)} exceeds input "
+                f"resolution {(height, width)} for key {key}"
+            )
 
 
 class VideoResize(VideoTransform):
@@ -508,6 +586,44 @@ class VideoRandomPosterize(VideoTransform):
             raise ValueError(f"Backend {self.backend} not supported")
 
 
+class VideoToTensorUint8(VideoTransform):
+    def get_transform(self, mode: Literal["train", "eval"] = "train") -> Callable:
+        if self.backend == "torchvision":
+            return self.__class__.to_tensor_uint8
+        raise ValueError(f"Backend {self.backend} not supported")
+
+    def check_input(self, data: dict):
+        VideoToTensor.check_input(self, data)
+
+    @staticmethod
+    def to_tensor_uint8(frames: np.ndarray) -> torch.Tensor:
+        return torch.from_numpy(frames).permute(0, 3, 1, 2).contiguous()
+
+
+class VideoMaxAspectCrop(VideoTransform):
+    max_aspect: float = Field(..., description="Maximum allowed width/height aspect ratio.")
+
+    def get_transform(self, mode: Literal["train", "eval"] = "train") -> Callable:
+        if self.backend != "torchvision":
+            raise ValueError(f"Backend {self.backend} not supported")
+        max_aspect = float(self.max_aspect)
+        return lambda frames: self.crop_to_max_aspect(frames, max_aspect=max_aspect)
+
+    @staticmethod
+    def crop_to_max_aspect(frames: torch.Tensor, *, max_aspect: float) -> torch.Tensor:
+        if frames.ndim != 4 or int(frames.shape[1]) != 3:
+            raise ValueError(f"Expected frames tensor with shape [N, 3, H, W], got {tuple(frames.shape)}.")
+        height = int(frames.shape[-2])
+        width = int(frames.shape[-1])
+        if height <= 0 or width <= 0:
+            raise ValueError(f"Invalid frame spatial shape HxW={height}x{width}.")
+        if (width / height) <= float(max_aspect):
+            return frames.contiguous()
+        crop_width = max(1, int(np.floor(height * float(max_aspect))))
+        left = (width - crop_width) // 2
+        return frames[..., left : left + crop_width].contiguous()
+
+
 class VideoToTensor(VideoTransform):
     def get_transform(self, mode: Literal["train", "eval"] = "train") -> Callable:
         """Get the to tensor transform. Same transform for both train and eval.
@@ -556,6 +672,30 @@ class VideoToTensor(VideoTransform):
         """
         frames_tensor = torch.from_numpy(frames).to(torch.float32) / 255.0
         return frames_tensor.permute(0, 3, 1, 2)  # [T, C, H, W]
+
+
+class VideoToUint8Tensor(VideoTransform):
+    def get_transform(self, mode: Literal["train", "eval"] = "train") -> Callable:
+        if self.backend == "torchvision":
+            return self.__class__.to_uint8_tensor
+        raise ValueError(f"Backend {self.backend} not supported")
+
+    def check_input(self, data: dict):
+        super().check_input(data)
+        for key in self.apply_to:
+            assert torch.is_floating_point(data[key]), (
+                f"Video {key} must be a floating tensor before uint8 conversion, got {data[key].dtype}"
+            )
+            channels = int(data[key].shape[-3])
+            assert channels == 3, (
+                f"Video {key} must have 3 channels in CHW layout, got shape {tuple(data[key].shape)}"
+            )
+
+    @staticmethod
+    def to_uint8_tensor(frames: torch.Tensor) -> torch.Tensor:
+        if not torch.is_floating_point(frames):
+            raise TypeError(f"Expected floating tensor in [0, 1], got {frames.dtype}.")
+        return frames.mul(255.0).round().clamp_(0, 255).to(torch.uint8).contiguous()
 
 
 class VideoToNumpy(VideoTransform):

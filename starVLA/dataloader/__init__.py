@@ -67,5 +67,23 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
     elif dataset_py == "vlm_datasets":
         vlm_data_module = make_vlm_dataloader(cfg)
         vlm_train_dataloader = vlm_data_module["train_dataloader"]
-        
+
         return vlm_train_dataloader
+
+
+def build_dataloaders(cfg, dataset_py="lerobot_datasets_oxe"):
+    """Build (train, val) dataloaders, dispatching to the latent-world (LaWAM) path.
+
+    When ``cfg.framework.name == "LaWAM"`` the divergent latent-world dataloader
+    (carried in the ``dataloader.lawam`` parallel namespace) is used and returns a
+    ``(train, val)`` tuple. For every other framework the upstream
+    :func:`build_dataloader` is used unchanged and ``val`` is ``None``.
+    """
+    framework_name = ""
+    if hasattr(cfg, "framework"):
+        framework_name = str(getattr(cfg.framework, "name", "")).lower()
+    if framework_name == "lawam":
+        from starVLA.dataloader.lawam import build_lawam_dataloaders
+
+        return build_lawam_dataloaders(cfg)
+    return build_dataloader(cfg, dataset_py=dataset_py), None
