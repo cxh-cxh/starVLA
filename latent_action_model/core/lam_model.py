@@ -577,6 +577,9 @@ def load_latent_action_model(ckpt_path, yaml_path, *, backend="lawam", device="c
       - "lawam" (default): the native DINOv3 feature-space VAE defined below.
       - "dreamdojo": DreamDojo's pixel-space VAE adapted to this interface
         (see `latent_action_model.lam_backends.dreamdojo`).
+      - "unit": XPENG UniT's VQ latent-action tokenizer (GR00T N1.5-based),
+        driven through its vision-only path (see
+        `latent_action_model.lam_backends.unit`).
 
     `device` defaults to "cuda" but can be overridden via the env var
     `LAWAM_LAM_DEVICE` (e.g. "cpu" for CPU-only build smoke tests).
@@ -589,9 +592,13 @@ def load_latent_action_model(ckpt_path, yaml_path, *, backend="lawam", device="c
         # The DreamDojo loader places the model on `device` directly (it has no
         # separate Lightning wrapper to move later).
         return load_dreamdojo_lam(str(ckpt_path), str(yaml_path), device=device)
+    if backend == "unit":
+        from latent_action_model.lam_backends.unit import load_unit_lam
+
+        return load_unit_lam(str(ckpt_path), str(yaml_path), device=device)
     if backend != "lawam":
         raise ValueError(
-            f"Unknown LAM backend '{backend}'. Supported backends: 'lawam', 'dreamdojo'."
+            f"Unknown LAM backend '{backend}'. Supported backends: 'lawam', 'dreamdojo', 'unit'."
         )
 
     with open(yaml_path, 'r', encoding='utf-8') as f:
