@@ -161,10 +161,31 @@ class UnitLAMBackend(nn.Module):
         return features
 
 
+def _load_safetensors_sharded(dir_path: Path) -> Dict[str, torch.Tensor]:
+    """Load a sharded ``model.safetensors`` checkpoint (index in the same dir)."""
+    import json as _json
+
+    from safetensors.torch import load_file
+
+    with open(dir_path / "model.safetensors.index.json", "r", encoding="utf-8") as f:
+        weight_map = _json.load(f)["weight_map"]
+    state: Dict[str, torch.Tensor] = {}
+    shard_cache: Dict[str, Dict[str, torch.Tensor]] = {}
+    for name, shard_file in weight_map.items():
+        if shard_file not in shard_cache:
+            shard_cache[shard_file] = load_file(str(dir_path / shard_file))
+        if name in shard_cache[shard_file]:
+            state[name] = shard_cache[shard_file][name]
+    return state
+
+
 def _resolve_state_dict(ckpt_path: str) -> Dict[str, torch.Tensor]:
-    """Load a UniT tokenizer state dict from a ``.pt``/``.bin`` file or an HF dir."""
+    """Load a UniT tokenizer state dict from a ``.pt``/``.bin``/safetensors file or an HF dir."""
     path = Path(ckpt_path)
     if path.is_dir():
+        # Sharded safetensors (HF checkpoint format) -> model.safetensors.index.json.
+        if (path / "model.safetensors.index.json").exists():
+            return _load_safetensors_sharded(path)
         for name in ("pytorch_model.bin", "model.safetensors", "model.pt", "pytorch_model.pt"):
             candidate = path / name
             if candidate.exists():
@@ -172,7 +193,12 @@ def _resolve_state_dict(ckpt_path: str) -> Dict[str, torch.Tensor]:
                 break
         else:
             raise FileNotFoundError(f"No UniT tokenizer checkpoint found under {ckpt_path}")
-    state = torch.load(str(path), map_location="cpu")
+    if path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        state = load_file(str(path))
+    else:
+        state = torch.load(str(path), map_location="cpu")
     if isinstance(state, dict):
         # Unwrap a Lightning / trainer wrapper if present.
         for key in ("state_dict", "model", "model_state_dict"):
